@@ -1,0 +1,3 @@
+-- paperclip:migration-compat online_compatible: innmax INT-122 B5 — two plain indexes built concurrently; no lock held long and the previous release ignores them. IF NOT EXISTS keeps this a no-op on instances that already applied innmax's earlier 0334/0452 copy of these indexes.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "agent_wakeup_requests_company_idempotency_idx" ON "agent_wakeup_requests" USING btree ("company_id","idempotency_key");--> statement-breakpoint
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_wakeup_request_idx" ON "heartbeat_runs" USING btree ("wakeup_request_id") WHERE "heartbeat_runs"."wakeup_request_id" is not null;

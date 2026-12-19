@@ -1,3 +1,4 @@
+import { MCP_APPS_CLIENT_CAPABILITY, MCP_SKILLS_CLIENT_CAPABILITY } from "@paperclipai/shared";
 import { createHash } from "node:crypto";
 import { markMcpHttpResponseFailure, retainMcpConnectionFailure, withMcpConnectionFailure } from "./mcp-connection-failure.js";
 // Helpers for talking to remote MCP servers over the Streamable HTTP transport.
@@ -13,12 +14,77 @@ import { markMcpHttpResponseFailure, retainMcpConnectionFailure, withMcpConnecti
 // code path that POSTs JSON-RPC to a remote `/mcp` endpoint must (a) send the
 // Accept header and (b) be able to read an SSE-framed response.
 
-import { createHmac, randomUUID } from "node:crypto";
-import { hostname } from "node:os";
-
 /** The Accept header value required by the MCP Streamable HTTP transport. */
 export const MCP_HTTP_ACCEPT = "application/json, text/event-stream";
-export const MCP_PROTOCOL_VERSION = "2025-06-18";
+/**
+ * The newest legacy (initialize-handshake) protocol version Paperclip requests.
+ * Servers that only speak an older legacy version answer `initialize` with it.
+ */
+export const MCP_PROTOCOL_VERSION = "2025-11-25";
+/** Stateless MCP: no handshake or session; every request carries its own `_meta`. */
+export const MCP_MODERN_PROTOCOL_VERSION = "2026-07-28";
+/** Newest first. Modern versions are tried before the legacy handshake. */
+export const MCP_SUPPORTED_PROTOCOL_VERSIONS = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] as const;
+export const MCP_CLIENT_INFO = { name: "paperclip", version: "1" } as const;
+
+export const MCP_ERROR_HEADER_MISMATCH = -32020;
+export const MCP_ERROR_MISSING_CLIENT_CAPABILITY = -32021;
+export const MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION = -32022;
+const MODERN_ERROR_CODES = new Set([MCP_ERROR_HEADER_MISMATCH, MCP_ERROR_MISSING_CLIENT_CAPABILITY, MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION]);
+
+/** MCP Tasks extension; see mcp-tasks.ts. Kept here so request building has no import cycle. */
+export const MCP_TASKS_EXTENSION_ID = "io.modelcontextprotocol/tasks";
+const MCP_TASK_METHODS = new Set(["tasks/get", "tasks/update", "tasks/cancel"]);
+
+/** MCP OAuth Client Credentials extension; declared only by connections that use machine sign-in. */
+export const MCP_OAUTH_CLIENT_CREDENTIALS_EXTENSION_ID = "io.modelcontextprotocol/oauth-client-credentials";
+
+const META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
+const META_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities";
+const META_CLIENT_INFO = "io.modelcontextprotocol/clientInfo";
+
+function record(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+/** True for stateless protocol versions (2026-07-28 and later). */
+export function isModernMcpProtocolVersion(version: unknown): version is string {
+  return typeof version === "string" && /^\d{4}-\d{2}-\d{2}$/.test(version) && version >= MCP_MODERN_PROTOCOL_VERSION;
+}
+
+/**
+ * Capabilities for the version in use. Modern servers learn them per request;
+ * they may then return URL input requests, which Paperclip shows as a link.
+ * Legacy sessions keep the handshake capabilities they have always received.
+ */
+export function mcpClientCapabilities(protocolVersion: string, options: { declareTasks?: boolean; elicitationForm?: boolean; declareClientCredentials?: boolean } = {}): Record<string, unknown> {
+  const version: string = protocolVersion;
+  // The skills and tasks extensions are defined against stateless MCP only.
+  // Tasks are declared only where Paperclip can wait on one: a provider tool
+  // call over HTTP and the task requests themselves (spec: per request).
+  // Form questions are declared only where a person can answer them: an HTTP
+  // tool call that belongs to a task, or an HTTP session (whose questions
+  // outside a task are answered "cancel" at once). See MCP-ELICITATION.md.
+  if (isModernMcpProtocolVersion(protocolVersion)) {
+    return { elicitation: options.elicitationForm ? { form: {}, url: {} } : { url: {} }, extensions: {
+      ...MCP_APPS_CLIENT_CAPABILITY, ...MCP_SKILLS_CLIENT_CAPABILITY,
+      ...(options.declareTasks ? { [MCP_TASKS_EXTENSION_ID]: {} } : {}),
+      ...(options.declareClientCredentials ? { [MCP_OAUTH_CLIENT_CREDENTIALS_EXTENSION_ID]: {} } : {}),
+    } };
+  }
+  // 2025-06-18 knows only form questions (`{}`); 2025-11-25 added URL mode.
+  const legacyElicitation = !options.elicitationForm ? null
+    : version >= "2025-11-25" ? { form: {}, url: {} }
+      : version >= "2025-06-18" ? {} : null;
+  return { ...(legacyElicitation ? { elicitation: legacyElicitation } : {}), extensions: MCP_APPS_CLIENT_CAPABILITY };
+}
+
+/** Newest version both sides support, or null when there is none. */
+export function selectMcpProtocolVersion(serverVersions: unknown): string | null {
+  if (!Array.isArray(serverVersions)) return null;
+  const offered = new Set(serverVersions.filter((value): value is string => typeof value === "string"));
+  return MCP_SUPPORTED_PROTOCOL_VERSIONS.find((version) => offered.has(version)) ?? null;
+}
 
 export class McpHttpResponseError extends Error {
   constructor(readonly reason: "invalid_json" | "malformed_response" | "too_large", message: string) {
@@ -40,6 +106,276 @@ export function mcpHttpRequestHeaders(extra?: Record<string, string>): Record<st
   };
 }
 
+function headerValue(headers: Record<string, string> | undefined, name: string): string | null {
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers ?? {})) if (key.toLowerCase() === lower) return value;
+  return null;
+}
+
+function setHeader(headers: Record<string, string>, name: string, value: string) {
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(headers)) if (key.toLowerCase() === lower) delete headers[key];
+  headers[name] = value;
+}
+
+/** The protocol version these request headers carry, if any. */
+export function mcpProtocolVersionOf(headers: Record<string, string> | undefined): string | null {
+  return headerValue(headers, "mcp-protocol-version");
+}
+
+/**
+ * Header-safe form of a value mirrored from the body (spec: Value Encoding).
+ * Unsafe values, and values that look like the sentinel, are Base64 encoded.
+ */
+export function encodeMcpHeaderValue(value: string): string {
+  const safe = /^[\x20-\x7E\t]*$/.test(value) && !/^[ \t]|[ \t]$/.test(value)
+    && !(value.startsWith("=?base64?") && value.endsWith("?="));
+  return safe ? value : `=?base64?${Buffer.from(value, "utf8").toString("base64")}?=`;
+}
+
+const HEADER_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/**
+ * Validate a tool's `x-mcp-header` annotations. Annotations must sit on a
+ * primitive property reached only through `properties` keys, use a header
+ * token, and be unique. Clients on HTTP must drop tools that break this.
+ */
+export function mcpToolHeaderParameters(inputSchema: unknown):
+  { ok: true; parameters: Array<{ header: string; path: string[] }> } | { ok: false; reason: string } {
+  const parameters: Array<{ header: string; path: string[] }> = [];
+  // Most tools have no annotations; their schemas are never rejected by this check.
+  try {
+    if (!JSON.stringify(inputSchema ?? null).includes("x-mcp-header")) return { ok: true, parameters };
+  } catch {
+    return { ok: true, parameters };
+  }
+  const seen = new Set<string>();
+  let nodes = 0;
+  const visit = (node: unknown, path: string[], reachable: boolean, depth: number): string | null => {
+    if (++nodes > 5_000 || depth > 32) return "the input schema is too large to check";
+    if (Array.isArray(node)) {
+      for (const item of node) { const failure = visit(item, path, false, depth + 1); if (failure) return failure; }
+      return null;
+    }
+    const schema = record(node);
+    if (!schema) return null;
+    if ("x-mcp-header" in schema) {
+      const header = schema["x-mcp-header"];
+      if (!reachable || path.length === 0) return "x-mcp-header is only allowed on a property reached through properties";
+      if (typeof header !== "string" || !HEADER_TOKEN.test(header)) return "x-mcp-header must be an HTTP header name token";
+      if (!["string", "integer", "boolean"].includes(String(schema.type))) return "x-mcp-header is only allowed on string, integer, or boolean properties";
+      if (seen.has(header.toLowerCase())) return "x-mcp-header values must be unique";
+      seen.add(header.toLowerCase());
+      parameters.push({ header, path });
+    }
+    for (const [key, child] of Object.entries(schema)) {
+      // Instance values, not subschemas: a large enum is not a large schema.
+      if (key === "enum" || key === "const" || key === "examples" || key === "default") continue;
+      if (key === "properties" && record(child)) {
+        for (const [name, property] of Object.entries(record(child)!)) {
+          const failure = visit(property, [...path, name], reachable, depth + 1);
+          if (failure) return failure;
+        }
+      } else if (child && typeof child === "object") {
+        const failure = visit(child, path, false, depth + 1);
+        if (failure) return failure;
+      }
+    }
+    return null;
+  };
+  const failure = visit(inputSchema, [], true, 0);
+  return failure ? { ok: false, reason: failure } : { ok: true, parameters };
+}
+
+function mcpParamHeaders(inputSchema: unknown, args: unknown): Record<string, string> {
+  const annotations = mcpToolHeaderParameters(inputSchema);
+  if (!annotations.ok) return {};
+  const headers: Record<string, string> = {};
+  for (const { header, path } of annotations.parameters) {
+    let value: unknown = args;
+    for (const key of path) value = record(value)?.[key];
+    const text = typeof value === "string" ? value
+      : typeof value === "boolean" ? String(value)
+        : typeof value === "number" && Number.isSafeInteger(value) ? String(value) : null;
+    if (text !== null) headers[`Mcp-Param-${header}`] = encodeMcpHeaderValue(text);
+  }
+  return headers;
+}
+
+export type McpJsonRpcRequest = { id?: string | number; method: string; params?: Record<string, unknown> };
+
+/**
+ * Build one Streamable HTTP POST. Every request mirrors its method (and name
+ * or URI) into headers. When the headers select a modern protocol version the
+ * body also carries the version, capabilities, and client identity in `_meta`,
+ * because modern servers keep no handshake state.
+ */
+export function mcpHttpRequestInit(
+  headers: Record<string, string> | undefined,
+  message: McpJsonRpcRequest,
+  options: { toolInputSchema?: unknown; declareTasks?: boolean; elicitationForm?: boolean; declareClientCredentials?: boolean; progressToken?: string } = {},
+): { method: "POST"; headers: Record<string, string>; body: string } {
+  const requestHeaders = mcpHttpRequestHeaders(headers);
+  const protocolVersion = mcpProtocolVersionOf(headers);
+  let params = message.params ?? {};
+  // Asks the server to stream `notifications/progress` for this request.
+  if (options.progressToken) params = { ...params, _meta: { ...record(params._meta), progressToken: options.progressToken } };
+  if (isModernMcpProtocolVersion(protocolVersion)) {
+    params = {
+      ...params,
+      _meta: {
+        ...record(params._meta),
+        [META_PROTOCOL_VERSION]: protocolVersion,
+        [META_CLIENT_CAPABILITIES]: mcpClientCapabilities(protocolVersion, { declareTasks: options.declareTasks, elicitationForm: options.elicitationForm, declareClientCredentials: options.declareClientCredentials }),
+        [META_CLIENT_INFO]: MCP_CLIENT_INFO,
+      },
+    };
+  }
+  for (const key of Object.keys(requestHeaders)) if (key.toLowerCase().startsWith("mcp-param-")) delete requestHeaders[key];
+  setHeader(requestHeaders, "Mcp-Method", message.method);
+  const name = message.method === "resources/read" ? params.uri
+    : message.method === "tools/call" || message.method === "prompts/get" ? params.name
+      : MCP_TASK_METHODS.has(message.method) ? params.taskId : undefined;
+  if (typeof name === "string") setHeader(requestHeaders, "Mcp-Name", encodeMcpHeaderValue(name));
+  else for (const key of Object.keys(requestHeaders)) if (key.toLowerCase() === "mcp-name") delete requestHeaders[key];
+  if (message.method === "tools/call" && options.toolInputSchema !== undefined) {
+    Object.assign(requestHeaders, mcpParamHeaders(options.toolInputSchema, params.arguments));
+  }
+  return {
+    method: "POST",
+    headers: requestHeaders,
+    body: JSON.stringify({ jsonrpc: "2.0", ...(message.id !== undefined ? { id: message.id } : {}), method: message.method, params }),
+  };
+}
+
+export type McpModernError = { code: number; message: string; supported: string[] | null };
+
+/** A JSON-RPC error that only a modern (stateless) server sends. */
+export function mcpModernErrorOf(payload: unknown): McpModernError | null {
+  const error = record(record(payload)?.error);
+  if (!error || typeof error.code !== "number" || !MODERN_ERROR_CODES.has(error.code)) return null;
+  const data = record(error.data);
+  const supported = Array.isArray(data?.supported) ? data.supported : Array.isArray(data?.supportedVersions) ? data.supportedVersions : null;
+  return {
+    code: error.code,
+    message: typeof error.message === "string" ? error.message : "",
+    supported: supported?.filter((value): value is string => typeof value === "string") ?? null,
+  };
+}
+
+async function readSmallBody(response: Response, maxBytes = 64 * 1024): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return (await response.text()).slice(0, maxBytes);
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  try {
+    while (bytes < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    // Never await this: the body may be one branch of a clone, and its
+    // cancellation can wait on the other branch the caller has not read yet.
+    void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+  return text;
+}
+
+/**
+ * Read a rejected response's modern error without consuming the caller's body.
+ * Modern servers reject unsupported versions and header mismatches with 400.
+ */
+export async function readMcpModernError(response: Response): Promise<McpModernError | null> {
+  if (response.ok || ![400, 404].includes(response.status)) return null;
+  try {
+    const text = await readSmallBody(response.clone());
+    return mcpModernErrorOf(parseMcpHttpResponseBody(text, response.headers.get("content-type")));
+  } catch {
+    return null;
+  }
+}
+
+/** `resultType` is required from modern servers; older servers omit it. */
+export function mcpResultType(result: unknown): string {
+  const value = record(result)?.resultType;
+  return typeof value === "string" && value ? value : "complete";
+}
+
+export type McpInputRequired = {
+  inputRequests: Record<string, { method: string; params: Record<string, unknown> }>;
+  requestState: string | null;
+};
+
+/** An interim multi round-trip result asking the client for more input. */
+export function mcpInputRequired(result: unknown): McpInputRequired | null {
+  const value = record(result);
+  if (!value || mcpResultType(value) !== "input_required") return null;
+  const inputRequests: McpInputRequired["inputRequests"] = {};
+  for (const [key, entry] of Object.entries(record(value.inputRequests) ?? {})) {
+    const request = record(entry);
+    if (typeof request?.method === "string") inputRequests[key] = { method: request.method, params: record(request.params) ?? {} };
+  }
+  return { inputRequests, requestState: typeof value.requestState === "string" ? value.requestState : null };
+}
+
+/** Freshness hint on a complete cacheable result (spec: Caching). */
+export function mcpCacheHint(result: unknown, maxTtlMs = 10 * 60_000): { ttlMs: number; scope: "public" | "private" } | null {
+  const value = record(result);
+  if (!value || mcpResultType(value) !== "complete" || typeof value.ttlMs !== "number" || !Number.isFinite(value.ttlMs) || value.ttlMs <= 0) return null;
+  return { ttlMs: Math.min(Math.floor(value.ttlMs), maxTtlMs), scope: value.cacheScope === "public" ? "public" : "private" };
+}
+
+/**
+ * A bounded in-memory cache for cacheable MCP results. Results come from
+ * providers, so both the entry count and the bytes held are capped: a result
+ * larger than `maxEntryBytes` is never cached, and the oldest entries are
+ * evicted to keep the total under `maxBytes`. One connection can only push out
+ * others' entries (a cache miss), never grow the process.
+ */
+export class McpResultCache<T> {
+  readonly #entries = new Map<string, { value: T; expiresAt: number; bytes: number }>();
+  #bytes = 0;
+  constructor(
+    readonly maxEntries = 500,
+    readonly now: () => number = Date.now,
+    readonly maxBytes = 32 * 1024 * 1024,
+    readonly maxEntryBytes = 2 * 1024 * 1024,
+  ) {}
+  get bytes() { return this.#bytes; }
+  get(key: string): T | undefined {
+    const entry = this.#entries.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= this.now()) { this.delete(key); return undefined; }
+    return entry.value;
+  }
+  set(key: string, value: T, ttlMs: number) {
+    if (ttlMs <= 0) return;
+    let bytes: number;
+    try { bytes = Buffer.byteLength(JSON.stringify(value) ?? "", "utf8"); } catch { return; }
+    this.delete(key);
+    if (bytes > this.maxEntryBytes) return;
+    while (this.#entries.size > 0 && (this.#entries.size >= this.maxEntries || this.#bytes + bytes > this.maxBytes)) {
+      this.delete(this.#entries.keys().next().value!);
+    }
+    this.#entries.set(key, { value, expiresAt: this.now() + ttlMs, bytes });
+    this.#bytes += bytes;
+  }
+  delete(key: string) {
+    const entry = this.#entries.get(key);
+    if (!entry) return;
+    this.#bytes -= entry.bytes;
+    this.#entries.delete(key);
+  }
+  deletePrefix(prefix: string) {
+    for (const key of [...this.#entries.keys()]) if (key.startsWith(prefix)) this.delete(key);
+  }
+  clear() { this.#entries.clear(); this.#bytes = 0; }
+}
+
 export class McpHttpInitializationError extends Error {
   constructor(
     message: string,
@@ -52,61 +388,184 @@ export class McpHttpInitializationError extends Error {
   }
 }
 
-/**
- * The negotiated identity of one Streamable HTTP session. The raw upstream
- * session id lives only here, in transport memory: it is never persisted with
- * the connection and never written to a durable log.
- */
-export interface McpHttpSessionIdentity {
-  protocolVersion: string;
-  sessionId: string | null;
+// The protocol era is a property of the server, not of one identity's session,
+// so it is remembered per connection endpoint for much longer than a session.
+const eras = new Map<string, { protocolVersion: string; expiresAt: number }>();
+const ERA_TTL_MS = 24 * 60 * 60_000;
+
+/** Remember a server's negotiated version, e.g. from the saved connection. */
+export function rememberMcpProtocolVersion(eraKey: string, protocolVersion: string) {
+  if (!MCP_SUPPORTED_PROTOCOL_VERSIONS.includes(protocolVersion as never)) return;
+  for (const [key, value] of eras) if (value.expiresAt <= Date.now()) eras.delete(key);
+  if (eras.size >= 2000) eras.delete(eras.keys().next().value!);
+  eras.set(eraKey, { protocolVersion, expiresAt: Date.now() + ERA_TTL_MS });
 }
 
-/** The per-request headers that address an already negotiated session. */
-export function mcpHttpSessionHeaders(
-  identity: McpHttpSessionIdentity,
-): Record<string, string> {
-  return {
-    "MCP-Protocol-Version": identity.protocolVersion,
-    ...(identity.sessionId ? { "Mcp-Session-Id": identity.sessionId } : {}),
-  };
+export function knownMcpProtocolVersion(eraKey: string): string | null {
+  const cached = eras.get(eraKey);
+  if (!cached || cached.expiresAt <= Date.now()) return null;
+  return cached.protocolVersion;
 }
 
-/**
- * Establish a Streamable HTTP session. Callers may retain the negotiated
- * identity in memory within their authenticated scope; no session id is
- * persisted with the connection or written to a durable log.
- */
-export async function initializeMcpHttpSession(input: {
+export function forgetMcpProtocolVersion(eraKey: string) {
+  eras.delete(eraKey);
+  serverCapabilities.delete(eraKey);
+}
+
+// Which extensions a stateless server declared in `server/discover`, kept
+// beside its era so a catalog refresh can tell whether the server serves skills
+// without asking again. Only the extension names are kept, never the payload,
+// so each entry is small and bounded however large the server's answer is.
+const MAX_REMEMBERED_EXTENSIONS = 32;
+const MAX_EXTENSION_ID_LENGTH = 128;
+const serverCapabilities = new Map<string, { capabilities: Record<string, unknown>; expiresAt: number }>();
+
+export function rememberMcpServerCapabilities(eraKey: string, capabilities: Record<string, unknown>) {
+  const declared = Object.keys(record(capabilities.extensions) ?? {})
+    .filter((id) => id.length <= MAX_EXTENSION_ID_LENGTH)
+    .slice(0, MAX_REMEMBERED_EXTENSIONS);
+  for (const [key, value] of serverCapabilities) if (value.expiresAt <= Date.now()) serverCapabilities.delete(key);
+  if (serverCapabilities.size >= 2000) serverCapabilities.delete(serverCapabilities.keys().next().value!);
+  serverCapabilities.set(eraKey, {
+    capabilities: { extensions: Object.fromEntries(declared.map((id) => [id, {}])) },
+    expiresAt: Date.now() + ERA_TTL_MS,
+  });
+}
+
+/** The extensions a stateless server last declared (`{extensions: {id: {}}}`), or null when not known in this process. */
+export function knownMcpServerCapabilities(eraKey: string): Record<string, unknown> | null {
+  const cached = serverCapabilities.get(eraKey);
+  if (!cached || cached.expiresAt <= Date.now()) return null;
+  return cached.capabilities;
+}
+
+/** Whether advertised capabilities declare an MCP extension. */
+export function mcpServerDeclaresExtension(capabilities: Record<string, unknown> | null, extensionId: string): Record<string, unknown> | null {
+  const extensions = record(capabilities?.extensions);
+  return record(extensions?.[extensionId]);
+}
+
+type McpInitializeInput = {
   send: (init: RequestInit) => Promise<Response>;
   headers?: Record<string, string>;
   requestId: string;
-}): Promise<Record<string, string>> {
-  const identity = await openMcpHttpSession(input);
-  return { ...(input.headers ?? {}), ...mcpHttpSessionHeaders(identity) };
+  /** Identifies the server (connection + endpoint) so its era is probed once. */
+  eraKey?: string;
+  /**
+   * Declare form questions at `initialize`. Only for sessions whose every
+   * request answers a server's `elicitation/create` (tool calls); a session
+   * that only reads must not invite a question it would leave waiting.
+   */
+  elicitationForm?: boolean;
+};
+
+type DiscoverOutcome = { protocolVersion: string; capabilities?: Record<string, unknown> } | { legacy: true };
+
+/**
+ * Ask the server which versions it supports (`server/discover`). A modern
+ * server answers with them, or with a modern error listing them. Anything
+ * else identifies a legacy server, which then gets the `initialize` handshake.
+ */
+async function discoverMcpProtocol(input: McpInitializeInput): Promise<DiscoverOutcome> {
+  const requestId = `${input.requestId}-discover`;
+  const init = mcpHttpRequestInit(
+    { ...input.headers, "MCP-Protocol-Version": MCP_MODERN_PROTOCOL_VERSION },
+    { id: requestId, method: "server/discover", params: {} },
+  );
+  let response: Response;
+  try {
+    response = await input.send(init);
+  } catch (error) {
+    // A timeout or abort belongs to the caller. Other failures are what some
+    // legacy servers do with an unknown method; the handshake reports its own.
+    if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) throw error;
+    return { legacy: true };
+  }
+  if (response.status === 401 || response.status === 403) {
+    // Preserve the challenge exactly as the handshake would have, for sign-in.
+    throw markMcpHttpResponseFailure(response, new McpHttpInitializationError(
+      `Remote MCP initialization returned HTTP ${response.status}`, "initialize", response.status, response,
+    ));
+  }
+  let payload: unknown = null;
+  try {
+    payload = response.ok
+      ? await readMcpHttpResponse(response, requestId, { maxBytes: 256 * 1024 })
+      : parseMcpHttpResponseBody(await readSmallBody(response), response.headers.get("content-type"));
+  } catch {
+    return { legacy: true };
+  }
+  const result = record(record(payload)?.result);
+  if (result && Array.isArray(result.supportedVersions)) {
+    const selected = selectMcpProtocolVersion(result.supportedVersions);
+    if (!selected) throw new McpHttpInitializationError("This app uses an MCP version Paperclip does not support yet.", "initialize", response.status);
+    const capabilities = record(result.capabilities);
+    return { protocolVersion: selected, ...(capabilities ? { capabilities } : {}) };
+  }
+  const modernError = mcpModernErrorOf(payload);
+  if (modernError) {
+    if (modernError.code !== MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION || !modernError.supported) return { protocolVersion: MCP_MODERN_PROTOCOL_VERSION };
+    const selected = selectMcpProtocolVersion(modernError.supported);
+    if (!selected) throw new McpHttpInitializationError("This app uses an MCP version Paperclip does not support yet.", "initialize", response.status);
+    return { protocolVersion: selected };
+  }
+  return { legacy: true };
 }
 
 /**
- * Negotiate a Streamable HTTP session and return its identity instead of a
- * header bag, so a caller that keeps the session alive across operations can
- * merge freshly resolved credentials into every request.
+ * Establish how to talk to a Streamable HTTP server and return the protocol
+ * headers for later requests. Modern servers get only the version header (no
+ * handshake, no session); legacy servers get the `initialize` handshake.
+ * Callers may retain the headers in the in-memory cache scoped to the
+ * connection and effective credential identity.
  */
-export async function openMcpHttpSession(input: {
-  send: (init: RequestInit) => Promise<Response>;
-  headers?: Record<string, string>;
-  requestId: string;
-}): Promise<McpHttpSessionIdentity> {
+export async function initializeMcpHttpSession(input: McpInitializeInput): Promise<Record<string, string>> {
+  const remembered = input.eraKey ? knownMcpProtocolVersion(input.eraKey) : null;
+  const protocolVersion = await negotiateMcpProtocolVersion(input);
+  if (isModernMcpProtocolVersion(protocolVersion)) return { ...input.headers, "MCP-Protocol-Version": protocolVersion };
+  try {
+    return await initializeLegacyMcpHttpSession(input, protocolVersion);
+  } catch (error) {
+    // A remembered legacy server that now refuses the handshake may have moved
+    // to stateless MCP. Probe again rather than failing every call until the
+    // cached era expires.
+    if (!remembered || !input.eraKey || !(error instanceof McpHttpInitializationError)
+      || error.stage !== "initialize" || ![400, 404, 405].includes(error.status ?? 0)) throw error;
+    forgetMcpProtocolVersion(input.eraKey);
+    const reprobed = await negotiateMcpProtocolVersion(input);
+    if (!isModernMcpProtocolVersion(reprobed)) throw error;
+    await error.response?.body?.cancel().catch(() => undefined);
+    return { ...input.headers, "MCP-Protocol-Version": reprobed };
+  }
+}
+
+/**
+ * The version to use with this server: the remembered one, or the newest
+ * mutually supported version from `server/discover`. A legacy server yields
+ * the legacy version Paperclip requests in its `initialize` handshake.
+ */
+export async function negotiateMcpProtocolVersion(input: McpInitializeInput): Promise<string> {
+  const known = input.eraKey ? knownMcpProtocolVersion(input.eraKey) : null;
+  if (known) return known;
+  const outcome = await discoverMcpProtocol(input);
+  const protocolVersion = "protocolVersion" in outcome ? outcome.protocolVersion : MCP_PROTOCOL_VERSION;
+  if (input.eraKey) rememberMcpProtocolVersion(input.eraKey, protocolVersion);
+  if (input.eraKey && "capabilities" in outcome && outcome.capabilities) rememberMcpServerCapabilities(input.eraKey, outcome.capabilities);
+  return protocolVersion;
+}
+
+async function initializeLegacyMcpHttpSession(input: McpInitializeInput, requestedVersion: string): Promise<Record<string, string>> {
   const initializeResponse = await input.send({
     method: "POST",
-    headers: mcpHttpRequestHeaders(input.headers),
+    headers: mcpHttpRequestHeaders({ ...input.headers, "Mcp-Method": "initialize" }),
     body: JSON.stringify({
       jsonrpc: "2.0",
       id: `${input.requestId}-initialize`,
       method: "initialize",
       params: {
-        protocolVersion: MCP_PROTOCOL_VERSION,
-        capabilities: {},
-        clientInfo: { name: "paperclip", version: "1" },
+        protocolVersion: requestedVersion,
+        capabilities: mcpClientCapabilities(requestedVersion, { elicitationForm: input.elicitationForm }),
+        clientInfo: MCP_CLIENT_INFO,
       },
     }),
   });
@@ -131,15 +590,16 @@ export async function openMcpHttpSession(input: {
   if (!resultRecord) throw new McpHttpInitializationError("Remote MCP initialization failed", "initialize", null);
   const protocolVersion = typeof resultRecord?.protocolVersion === "string" && resultRecord.protocolVersion
     ? resultRecord.protocolVersion
-    : MCP_PROTOCOL_VERSION;
+    : requestedVersion;
   const sessionId = initializeResponse.headers.get("mcp-session-id");
-  const identity: McpHttpSessionIdentity = { protocolVersion, sessionId };
+  const sessionHeaders: Record<string, string> = {
+    ...(input.headers ?? {}),
+    "MCP-Protocol-Version": protocolVersion,
+    ...(sessionId ? { "Mcp-Session-Id": sessionId } : {}),
+  };
   const initializedResponse = await input.send({
     method: "POST",
-    headers: mcpHttpRequestHeaders({
-      ...(input.headers ?? {}),
-      ...mcpHttpSessionHeaders(identity),
-    }),
+    headers: mcpHttpRequestHeaders({ ...sessionHeaders, "Mcp-Method": "notifications/initialized" }),
     body: JSON.stringify({
       jsonrpc: "2.0",
       method: "notifications/initialized",
@@ -153,702 +613,8 @@ export async function openMcpHttpSession(input: {
       initializedResponse.status,
     ));
   }
-  return identity;
+  return sessionHeaders;
 }
-
-// ---------------------------------------------------------------------------
-// Persistent, run-scoped sessions for stateful MCP servers
-// ---------------------------------------------------------------------------
-//
-// A stateful MCP server (Playwright MCP in `--isolated` mode, for example)
-// binds its state — the browser context, its tabs and cookies — to the
-// Streamable HTTP session. Initializing per operation therefore hands every
-// call a blank context, which is what made a navigate/read/screenshot sequence
-// behave as if nothing had happened (INT-99/INT-101).
-//
-// The registry below keeps one transport alive per fully re-validated scope
-// inside a single server-authenticated run. It deliberately does NOT:
-//  - share a session across runs, workers, scopes, or fingerprints,
-//  - persist the raw upstream session id anywhere outside this process,
-//  - re-initialize silently after a loss, or replay an operation whose
-//    outcome is unknown.
-
-/** Unambiguous separator for the digest inputs below. */
-const FIELD_SEPARATOR = "\u001f";
-
-export const MCP_SESSION_IDLE_TTL_MS = 15 * 60 * 1000;
-export const MCP_SESSION_ABSOLUTE_TTL_MS = 60 * 60 * 1000;
-export const MCP_SESSION_KEEP_ALIVE_INTERVAL_MS = 60 * 1000;
-export const MCP_SESSION_LOST_REASON_CODE = "mcp_session_lost";
-
-/** Why a scope's session stopped being usable. Surfaced to the caller as-is. */
-export type McpSessionLossReason =
-  | "idle_timeout"
-  | "absolute_timeout"
-  | "authorization_expired"
-  | "run_ended"
-  | "server_restart"
-  | "owner_lost"
-  | "config_changed"
-  | "authorization_changed"
-  | "upstream_session_expired"
-  | "heartbeat_failed"
-  | "open_failed"
-  | "explicit_close"
-  | "shutdown";
-
-export type McpSessionState = "opening" | "live" | "lost" | "closed";
-
-/**
- * The durable projection of a session's lifecycle. Every field is either an
- * irreversible digest, an owner identity, or a state/expiry marker — never a
- * raw session id, token, credential, or tool payload.
- */
-export interface McpSessionLifecycleRecord {
-  scopeHmac: string;
-  generation: number;
-  fingerprintHmac: string;
-  ownerInstanceId: string;
-  ownerBootId: string;
-  state: McpSessionState;
-  reason: string | null;
-  idleExpiresAt: string | null;
-  absoluteExpiresAt: string | null;
-  eventAt: string;
-}
-
-export type McpSessionTransitionDecision =
-  | { kind: "reuse" }
-  | { kind: "append"; record: McpSessionLifecycleRecord; message?: string };
-
-/**
- * The durable log the registry reasons against. `decide` runs inside the same
- * transaction that read the scope's latest record, so a transition can never
- * be interleaved with another writer's.
- */
-export interface McpSessionLifecyclePort {
-  transition(input: {
-    companyId: string;
-    runId: string;
-    agentId: string;
-    scopeHmac: string;
-    decide: (context: {
-      latest: McpSessionLifecycleRecord | null;
-      runActive: boolean;
-    }) => McpSessionTransitionDecision;
-  }): Promise<void>;
-}
-
-export class McpSessionLostError extends Error {
-  readonly reasonCode = MCP_SESSION_LOST_REASON_CODE;
-  constructor(
-    readonly reason: McpSessionLossReason,
-    readonly generation: number,
-  ) {
-    super(`The persistent MCP session is no longer usable (${reason})`);
-    this.name = "McpSessionLostError";
-  }
-}
-
-/** The identifiers a session may never be shared across. */
-export interface McpPersistentSessionScope {
-  companyId: string;
-  runId: string;
-  agentId: string;
-  /** Ordered, labelled identifiers; all are re-validated by the caller. */
-  parts: Array<[string, string | null | undefined]>;
-}
-
-export type McpSessionDispatchResult<T> =
-  | { outcome: "ok"; value: T; closeSession?: boolean }
-  | { outcome: "session_expired" };
-
-export interface McpPersistentSessionRequest<T> {
-  scope: McpPersistentSessionScope;
-  /** Grant/credential state: a change here is an authorization rotation. */
-  authorizationParts: Array<[string, string | null | undefined]>;
-  /** Connection/endpoint state: a change here is a configuration rotation. */
-  configurationParts: Array<[string, string | null | undefined]>;
-  /** Hard upper bound from the caller's authorization (token/session expiry). */
-  authorizationExpiresAt?: Date | null;
-  open: () => Promise<McpHttpSessionIdentity>;
-  dispatch: (
-    identity: McpHttpSessionIdentity,
-  ) => Promise<McpSessionDispatchResult<T>>;
-  /** Best-effort upstream DELETE. Attempted at most once per session. */
-  closeSession?: (identity: McpHttpSessionIdentity) => Promise<void>;
-  /** Liveness probe. Never counts as caller activity for the idle timer. */
-  ping?: (identity: McpHttpSessionIdentity) => Promise<void>;
-}
-
-export interface McpPersistentSessionRegistryOptions {
-  lifecycle: McpSessionLifecyclePort;
-  now?: () => number;
-  idleTtlMs?: number;
-  absoluteTtlMs?: number;
-  /** 0 disables the liveness probe. */
-  keepAliveIntervalMs?: number;
-  /** Instance-local key for the irreversible scope/fingerprint digests. */
-  scopeKey?: string;
-  /** Stable per worker slot across restarts; distinct per worker. */
-  ownerInstanceId?: string;
-  /** Unique per process start. A change means this worker restarted. */
-  ownerBootId?: string;
-  onLifecycleWriteFailure?: (error: unknown) => void;
-}
-
-interface LiveSession {
-  scopeHmac: string;
-  scope: { companyId: string; runId: string; agentId: string };
-  generation: number;
-  fingerprintHmac: string;
-  authorizationHmac: string;
-  configurationHmac: string;
-  identity: McpHttpSessionIdentity;
-  openedAtMs: number;
-  lastUsedAtMs: number;
-  authorizationExpiresAtMs: number | null;
-  closeAttempted: boolean;
-  closeSession?: (identity: McpHttpSessionIdentity) => Promise<void>;
-  ping?: (identity: McpHttpSessionIdentity) => Promise<void>;
-  keepAlive: ReturnType<typeof setInterval> | null;
-}
-
-type AcquirePlan =
-  | { kind: "reuse" }
-  | { kind: "open"; generation: number }
-  | { kind: "lost"; reason: McpSessionLossReason; generation: number };
-
-function defaultOwnerInstanceId(): string {
-  const slot =
-    process.env.PAPERCLIP_MCP_SESSION_OWNER_SLOT ??
-    process.env.NODE_APP_INSTANCE ??
-    process.env.pm_id ??
-    "0";
-  return `${hostname()}#${slot}`;
-}
-
-function defaultScopeKey(ownerInstanceId: string): string {
-  return (
-    process.env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET?.trim() ||
-    process.env.BETTER_AUTH_SECRET?.trim() ||
-    ownerInstanceId
-  );
-}
-
-export function createPersistentMcpSessionRegistry(
-  options: McpPersistentSessionRegistryOptions,
-) {
-  const now = options.now ?? (() => Date.now());
-  const idleTtlMs = options.idleTtlMs ?? MCP_SESSION_IDLE_TTL_MS;
-  const absoluteTtlMs = options.absoluteTtlMs ?? MCP_SESSION_ABSOLUTE_TTL_MS;
-  const keepAliveIntervalMs =
-    options.keepAliveIntervalMs ?? MCP_SESSION_KEEP_ALIVE_INTERVAL_MS;
-  const ownerInstanceId = options.ownerInstanceId ?? defaultOwnerInstanceId();
-  const ownerBootId = options.ownerBootId ?? randomUUID();
-  const scopeKey = options.scopeKey ?? defaultScopeKey(ownerInstanceId);
-  const live = new Map<string, LiveSession>();
-  const queues = new Map<string, Promise<unknown>>();
-  // Losses this process discovered on its own (a TTL sweep or a failed probe)
-  // rather than while serving a caller. The next caller for that scope is told
-  // the session was lost; only the call after it rebuilds. A scope that never
-  // calls again (its run ended) would otherwise keep an entry forever, so the
-  // oldest ones are dropped once the map is larger than any live fleet.
-  const unreportedLoss = new Map<
-    string,
-    { reason: McpSessionLossReason; generation: number }
-  >();
-  const UNREPORTED_LOSS_LIMIT = 1_000;
-
-  function digest(
-    domain: string,
-    parts: Array<[string, string | null | undefined]>,
-  ): string {
-    const canonical = parts
-      .map(([name, value]) => `${name}=${value ?? ""}`)
-      .join(FIELD_SEPARATOR);
-    return createHmac("sha256", scopeKey)
-      .update(`${domain}${FIELD_SEPARATOR}${canonical}`)
-      .digest("hex");
-  }
-
-  /**
-   * Run `task` after every previously queued task for the same scope. This is
-   * both the singleflight for the first initialize and the dispatch ordering
-   * guarantee: a stateful session may only ever have one operation in flight.
-   */
-  function enqueue<T>(scopeHmac: string, task: () => Promise<T>): Promise<T> {
-    const previous = queues.get(scopeHmac) ?? Promise.resolve();
-    const result = previous.then(task, task);
-    const tail = result.then(
-      () => undefined,
-      () => undefined,
-    );
-    queues.set(scopeHmac, tail);
-    void tail.then(() => {
-      if (queues.get(scopeHmac) === tail) queues.delete(scopeHmac);
-    });
-    return result;
-  }
-
-  function expiryReason(
-    session: LiveSession,
-    atMs: number,
-  ): McpSessionLossReason | null {
-    if (
-      session.authorizationExpiresAtMs !== null &&
-      atMs >= session.authorizationExpiresAtMs
-    ) {
-      return "authorization_expired";
-    }
-    if (atMs >= session.openedAtMs + absoluteTtlMs) return "absolute_timeout";
-    if (atMs >= session.lastUsedAtMs + idleTtlMs) return "idle_timeout";
-    return null;
-  }
-
-  function absoluteExpiryMs(session: LiveSession): number {
-    const ttlBound = session.openedAtMs + absoluteTtlMs;
-    return session.authorizationExpiresAtMs === null
-      ? ttlBound
-      : Math.min(ttlBound, session.authorizationExpiresAtMs);
-  }
-
-  function lifecycleRecord(
-    session: Pick<
-      LiveSession,
-      | "scopeHmac"
-      | "generation"
-      | "fingerprintHmac"
-      | "openedAtMs"
-      | "lastUsedAtMs"
-      | "authorizationExpiresAtMs"
-    >,
-    state: McpSessionState,
-    reason: string | null,
-    atMs: number,
-  ): McpSessionLifecycleRecord {
-    return {
-      scopeHmac: session.scopeHmac,
-      generation: session.generation,
-      fingerprintHmac: session.fingerprintHmac,
-      ownerInstanceId,
-      ownerBootId,
-      state,
-      reason,
-      idleExpiresAt: new Date(session.lastUsedAtMs + idleTtlMs).toISOString(),
-      absoluteExpiresAt: new Date(
-        absoluteExpiryMs(session as LiveSession),
-      ).toISOString(),
-      eventAt: new Date(atMs).toISOString(),
-    };
-  }
-
-  /** Drop the in-process transport without writing a durable transition. */
-  async function discardLive(session: LiveSession): Promise<void> {
-    if (session.keepAlive) {
-      clearInterval(session.keepAlive);
-      session.keepAlive = null;
-    }
-    if (live.get(session.scopeHmac) === session) {
-      live.delete(session.scopeHmac);
-    }
-    if (!session.closeAttempted && session.closeSession) {
-      session.closeAttempted = true;
-      try {
-        await session.closeSession(session.identity);
-      } catch {
-        // Best effort, at most once: a failed DELETE must never make the
-        // invalidated session reusable, and must never fail the caller.
-      }
-    }
-  }
-
-  /**
-   * Invalidate a live session and record the transition that caused it.
-   *
-   * `surfaced` says the caller is already being told about this invalidation.
-   * When it is not, the loss is remembered so the next caller is told
-   * explicitly instead of silently receiving a brand new session.
-   */
-  async function invalidate(
-    session: LiveSession,
-    reason: McpSessionLossReason,
-    options_: { surfaced?: boolean } = {},
-  ): Promise<void> {
-    const scope = session.scope;
-    const atMs = now();
-    if (!options_.surfaced) {
-      unreportedLoss.set(session.scopeHmac, {
-        reason,
-        generation: session.generation,
-      });
-      while (unreportedLoss.size > UNREPORTED_LOSS_LIMIT) {
-        const oldest = unreportedLoss.keys().next();
-        if (oldest.done) break;
-        unreportedLoss.delete(oldest.value);
-      }
-    }
-    const state: McpSessionState =
-      reason === "explicit_close" || reason === "shutdown" ? "closed" : "lost";
-    await discardLive(session);
-    try {
-      await options.lifecycle.transition({
-        ...scope,
-        scopeHmac: session.scopeHmac,
-        decide: ({ latest }) => {
-          if (
-            latest &&
-            (latest.generation !== session.generation ||
-              latest.ownerBootId !== ownerBootId ||
-              (latest.state !== "live" && latest.state !== "opening"))
-          ) {
-            return { kind: "reuse" };
-          }
-          return {
-            kind: "append",
-            record: lifecycleRecord(session, state, reason, atMs),
-            message: `MCP session ${state} (${reason})`,
-          };
-        },
-      });
-    } catch (error) {
-      options.onLifecycleWriteFailure?.(error);
-    }
-  }
-
-  function scheduleKeepAlive(session: LiveSession): void {
-    if (session.keepAlive || keepAliveIntervalMs <= 0 || !session.ping) return;
-    const timer = setInterval(() => {
-      void enqueue(session.scopeHmac, async () => {
-        if (live.get(session.scopeHmac) !== session) return;
-        // A probe is not caller activity: it reports liveness and sweeps an
-        // expired session, but it never extends the idle deadline.
-        const reason = expiryReason(session, now());
-        if (reason) {
-          await invalidate(session, reason);
-          return;
-        }
-        try {
-          await session.ping?.(session.identity);
-        } catch {
-          await invalidate(session, "heartbeat_failed");
-        }
-      });
-    }, keepAliveIntervalMs);
-    timer.unref?.();
-    session.keepAlive = timer;
-  }
-
-  function planAcquire(input: {
-    latest: McpSessionLifecycleRecord | null;
-    runActive: boolean;
-    session: LiveSession | null;
-    atMs: number;
-    fingerprintHmac: string;
-    authorizationHmac: string;
-  }): AcquirePlan {
-    const { latest, session, atMs } = input;
-    const owned =
-      latest !== null &&
-      (latest.state === "live" || latest.state === "opening");
-    if (!input.runActive) {
-      return {
-        kind: "lost",
-        reason: "run_ended",
-        generation: latest?.generation ?? 0,
-      };
-    }
-    if (!owned) {
-      return { kind: "open", generation: (latest?.generation ?? 0) + 1 };
-    }
-    if (latest.ownerInstanceId !== ownerInstanceId) {
-      // Another worker owns this session. Without owner routing we fail closed
-      // instead of adopting or rebuilding someone else's browser state.
-      return {
-        kind: "lost",
-        reason: "owner_lost",
-        generation: latest.generation,
-      };
-    }
-    if (latest.ownerBootId !== ownerBootId) {
-      return {
-        kind: "lost",
-        reason: "server_restart",
-        generation: latest.generation,
-      };
-    }
-    if (!session || session.generation !== latest.generation) {
-      return {
-        kind: "lost",
-        reason: "owner_lost",
-        generation: latest.generation,
-      };
-    }
-    if (latest.fingerprintHmac !== input.fingerprintHmac) {
-      return {
-        kind: "lost",
-        reason:
-          session.authorizationHmac !== input.authorizationHmac
-            ? "authorization_changed"
-            : "config_changed",
-        generation: latest.generation,
-      };
-    }
-    const expired = expiryReason(session, atMs);
-    if (expired) {
-      return { kind: "lost", reason: expired, generation: latest.generation };
-    }
-    return { kind: "reuse" };
-  }
-
-  async function acquire<T>(
-    request: McpPersistentSessionRequest<T>,
-    hmacs: {
-      scopeHmac: string;
-      fingerprintHmac: string;
-      authorizationHmac: string;
-      configurationHmac: string;
-    },
-  ): Promise<LiveSession> {
-    const scope = {
-      companyId: request.scope.companyId,
-      runId: request.scope.runId,
-      agentId: request.scope.agentId,
-    };
-    const unreported = unreportedLoss.get(hmacs.scopeHmac);
-    if (unreported) {
-      unreportedLoss.delete(hmacs.scopeHmac);
-      throw new McpSessionLostError(unreported.reason, unreported.generation);
-    }
-    const existing = live.get(hmacs.scopeHmac) ?? null;
-    const atMs = now();
-    // Held in a box: the plan is produced inside the transaction callback, and
-    // the decision there is what the code after the transition acts on.
-    const planned: { value: AcquirePlan } = {
-      value: { kind: "lost", reason: "owner_lost", generation: 0 },
-    };
-    await options.lifecycle.transition({
-      ...scope,
-      scopeHmac: hmacs.scopeHmac,
-      decide: ({ latest, runActive }) => {
-        const plan = planAcquire({
-          latest,
-          runActive,
-          session: existing,
-          atMs,
-          fingerprintHmac: hmacs.fingerprintHmac,
-          authorizationHmac: hmacs.authorizationHmac,
-        });
-        planned.value = plan;
-        if (plan.kind === "reuse") return { kind: "reuse" };
-        const projection = {
-          scopeHmac: hmacs.scopeHmac,
-          generation: plan.generation,
-          fingerprintHmac:
-            plan.kind === "lost" && latest
-              ? latest.fingerprintHmac
-              : hmacs.fingerprintHmac,
-          openedAtMs: existing?.openedAtMs ?? atMs,
-          lastUsedAtMs: existing?.lastUsedAtMs ?? atMs,
-          authorizationExpiresAtMs:
-            request.authorizationExpiresAt?.getTime() ?? null,
-        };
-        if (plan.kind === "lost") {
-          if (!latest || (latest.state !== "live" && latest.state !== "opening")) {
-            // Nothing live to invalidate (for example a run that ended before
-            // this scope ever had a session). Report the loss without writing
-            // a redundant transition.
-            return { kind: "reuse" };
-          }
-          return {
-            kind: "append",
-            record: lifecycleRecord(projection, "lost", plan.reason, atMs),
-            message: `MCP session lost (${plan.reason})`,
-          };
-        }
-        return {
-          kind: "append",
-          record: lifecycleRecord(
-            projection,
-            "opening",
-            latest ? "rebuilt" : "established",
-            atMs,
-          ),
-          message: `MCP session opening (generation ${plan.generation})`,
-        };
-      },
-    });
-
-    const plan = planned.value;
-    if (plan.kind === "lost") {
-      if (existing) await discardLive(existing);
-      throw new McpSessionLostError(plan.reason, plan.generation);
-    }
-    if (plan.kind === "reuse") return existing!;
-
-    if (existing) await discardLive(existing);
-    const generation = plan.generation;
-    let identity: McpHttpSessionIdentity;
-    try {
-      identity = await request.open();
-    } catch (error) {
-      const failed = {
-        scopeHmac: hmacs.scopeHmac,
-        generation,
-        fingerprintHmac: hmacs.fingerprintHmac,
-        openedAtMs: atMs,
-        lastUsedAtMs: atMs,
-        authorizationExpiresAtMs:
-          request.authorizationExpiresAt?.getTime() ?? null,
-      };
-      try {
-        await options.lifecycle.transition({
-          ...scope,
-          scopeHmac: hmacs.scopeHmac,
-          decide: () => ({
-            kind: "append",
-            record: lifecycleRecord(failed, "lost", "open_failed", now()),
-            message: "MCP session open failed",
-          }),
-        });
-      } catch (writeError) {
-        options.onLifecycleWriteFailure?.(writeError);
-      }
-      throw error;
-    }
-
-    const openedAtMs = now();
-    const session: LiveSession = {
-      scopeHmac: hmacs.scopeHmac,
-      scope,
-      generation,
-      fingerprintHmac: hmacs.fingerprintHmac,
-      authorizationHmac: hmacs.authorizationHmac,
-      configurationHmac: hmacs.configurationHmac,
-      identity,
-      openedAtMs,
-      lastUsedAtMs: openedAtMs,
-      authorizationExpiresAtMs:
-        request.authorizationExpiresAt?.getTime() ?? null,
-      closeAttempted: false,
-      closeSession: request.closeSession,
-      ping: request.ping,
-      keepAlive: null,
-    };
-    let conflict = false;
-    try {
-      await options.lifecycle.transition({
-        ...scope,
-        scopeHmac: hmacs.scopeHmac,
-        decide: ({ latest }) => {
-          if (
-            !latest ||
-            latest.generation !== generation ||
-            latest.ownerInstanceId !== ownerInstanceId ||
-            latest.ownerBootId !== ownerBootId
-          ) {
-            conflict = true;
-            return { kind: "reuse" };
-          }
-          return {
-            kind: "append",
-            record: lifecycleRecord(session, "live", "opened", openedAtMs),
-            message: `MCP session live (generation ${generation})`,
-          };
-        },
-      });
-    } catch (error) {
-      // The session exists upstream but we could not claim it durably, so a
-      // restart could not tell this apart from a first use. Close it instead.
-      await discardLive(session);
-      options.onLifecycleWriteFailure?.(error);
-      throw error;
-    }
-    if (conflict) {
-      await discardLive(session);
-      throw new McpSessionLostError("owner_lost", generation);
-    }
-    live.set(hmacs.scopeHmac, session);
-    scheduleKeepAlive(session);
-    return session;
-  }
-
-  return {
-    ownerInstanceId,
-    ownerBootId,
-
-    async withSession<T>(
-      request: McpPersistentSessionRequest<T>,
-    ): Promise<T> {
-      const scopeHmac = digest("scope", [
-        ["companyId", request.scope.companyId],
-        ["runId", request.scope.runId],
-        ["agentId", request.scope.agentId],
-        ...request.scope.parts,
-      ]);
-      const authorizationHmac = digest("authorization", request.authorizationParts);
-      const configurationHmac = digest("configuration", request.configurationParts);
-      const fingerprintHmac = digest("fingerprint", [
-        ["authorization", authorizationHmac],
-        ["configuration", configurationHmac],
-      ]);
-      return enqueue(scopeHmac, async () => {
-        const session = await acquire(request, {
-          scopeHmac,
-          fingerprintHmac,
-          authorizationHmac,
-          configurationHmac,
-        });
-        // Keep the probe/close closures bound to this call's freshly resolved
-        // credentials instead of the ones captured when the session opened.
-        session.closeSession = request.closeSession;
-        session.ping = request.ping;
-        const dispatched = await request.dispatch(session.identity);
-        if (dispatched.outcome === "session_expired") {
-          await invalidate(session, "upstream_session_expired", {
-            surfaced: true,
-          });
-          throw new McpSessionLostError(
-            "upstream_session_expired",
-            session.generation,
-          );
-        }
-        session.lastUsedAtMs = now();
-        if (dispatched.closeSession) {
-          // The caller asked for the close, so the next call may open a new
-          // session without being told this one is gone.
-          await invalidate(session, "explicit_close", { surfaced: true });
-        }
-        return dispatched.value;
-      });
-    },
-
-    /** Non-secret view for diagnostics and tests. */
-    describe() {
-      return [...live.values()].map((session) => ({
-        scopeHmac: session.scopeHmac,
-        generation: session.generation,
-        idleExpiresAt: new Date(
-          session.lastUsedAtMs + idleTtlMs,
-        ).toISOString(),
-        absoluteExpiresAt: new Date(absoluteExpiryMs(session)).toISOString(),
-      }));
-    },
-
-    async shutdown(): Promise<void> {
-      const sessions = [...live.values()];
-      for (const session of sessions) {
-        await enqueue(session.scopeHmac, () =>
-          invalidate(session, "shutdown"),
-        );
-      }
-    },
-  };
-}
-
-export type PersistentMcpSessionRegistry = ReturnType<
-  typeof createPersistentMcpSessionRegistry
->;
 
 function looksLikeJsonRpcMessage(value: unknown): boolean {
   if (typeof value !== "object" || value === null) return false;
@@ -906,13 +672,45 @@ export function parseMcpHttpResponseBody(bodyText: string, contentType: string |
   throw new SyntaxError("MCP SSE response contained no data events");
 }
 
+/** A `notifications/progress` for this request's token, or null for any other message. */
+export function mcpProgressNotificationOf(message: unknown, progressToken: string | undefined): { progress: unknown; total: unknown; message: unknown } | null {
+  const payload = record(message);
+  if (!progressToken || !payload || payload.method !== "notifications/progress" || "id" in payload) return null;
+  const params = record(payload.params);
+  if (!params || params.progressToken !== progressToken) return null;
+  return { progress: params.progress, total: params.total, message: params.message };
+}
+
+export type McpHttpResponseProgress = {
+  bytesReceived: number;
+  chunksReceived: number;
+  eventsReceived: number;
+  matchedResponse: boolean;
+  ended: boolean;
+};
+
 /** Read until the response for this request arrives, without waiting for an SSE
  * connection to close. Notifications and responses for other IDs are ignored. */
 export async function readMcpHttpResponse(
   response: Response,
   requestId: string | number,
-  options: { maxBytes?: number; onRequest?: (message: Record<string, unknown>) => Promise<void> } = {},
+  options: {
+    maxBytes?: number;
+    onRequest?: (message: Record<string, unknown>) => Promise<void>;
+    onProgress?: (progress: McpHttpResponseProgress) => void;
+    /**
+     * Bound an SSE stream per message instead of in total, so handled
+     * notifications (such as progress) do not use up the result's limit. Only
+     * for callers with an overall deadline: a stream of small notifications
+     * could otherwise never end.
+     */
+    limitPerMessage?: boolean;
+    /** Notifications sent on this request's stream before its result. Must not block. */
+    onNotification?: (message: Record<string, unknown>) => void;
+  } = {},
 ): Promise<unknown> {
+  const progress: McpHttpResponseProgress = { bytesReceived: 0, chunksReceived: 0, eventsReceived: 0, matchedResponse: false, ended: false };
+  options.onProgress?.(progress);
   const maxBytes = options.maxBytes ?? 8 * 1024 * 1024;
   const isStream = response.headers.get("content-type")?.toLowerCase().includes("text/event-stream");
   const reader = response.body?.getReader();
@@ -935,30 +733,46 @@ export async function readMcpHttpResponse(
   const inspect = async (message: unknown): Promise<unknown | undefined> => {
     if (!message || typeof message !== "object") return undefined;
     const record = message as Record<string, unknown>;
-    if (record.id === requestId && ("result" in record || "error" in record)) return record;
+    if (record.id === requestId && ("result" in record || "error" in record)) {
+      progress.matchedResponse = true;
+      return record;
+    }
     if ("method" in record && "id" in record) await options.onRequest?.(record);
+    else if ("method" in record) {
+      // A notification observer never fails or delays the call.
+      try { options.onNotification?.(record); } catch { /* ignored */ }
+    }
     return undefined;
   };
   const event = async (value: string) => {
     const data = value.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n");
     if (!data) return undefined;
+    progress.eventsReceived += 1;
     return inspect(parse(data));
   };
   try {
     while (true) {
       const { value, done } = await reader.read();
       bytes += value?.byteLength ?? 0;
-      if (bytes > maxBytes) throw new McpHttpResponseError("too_large", "MCP response exceeded the size limit");
+      progress.bytesReceived = bytes;
+      if (value) progress.chunksReceived += 1;
+      progress.ended = done;
+      // A JSON body is one message. An SSE stream is bounded in total unless the
+      // caller asks for a per-message bound (see limitPerMessage).
+      const perMessage = isStream && options.limitPerMessage === true;
+      if (!perMessage && bytes > maxBytes) throw new McpHttpResponseError("too_large", "MCP response exceeded the size limit");
       buffer += decoder.decode(value, { stream: !done });
       if (isStream) {
         // Normalize CRLF after concatenating chunks, including split CR/LF pairs.
         buffer = buffer.replace(/\r\n/g, "\n");
         let boundary: number;
         while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+          if (perMessage && Buffer.byteLength(buffer.slice(0, boundary), "utf8") > maxBytes) throw new McpHttpResponseError("too_large", "MCP response exceeded the size limit");
           const result = await event(buffer.slice(0, boundary));
           buffer = buffer.slice(boundary + 2);
           if (result !== undefined) return result;
         }
+        if (perMessage && Buffer.byteLength(buffer, "utf8") > maxBytes) throw new McpHttpResponseError("too_large", "MCP response exceeded the size limit");
       }
       if (done) break;
     }
@@ -975,8 +789,18 @@ const sessions = new Map<string, { headers: Record<string, string>; expiresAt: n
 const initializing = new Map<string, Promise<Record<string, string>>>();
 const SESSION_TTL_MS = 30 * 60_000;
 
+/** Separates cached state per credential without keeping the credential. */
+export function mcpCredentialFingerprint(headers: Record<string, string> | undefined) {
+  return createHash("sha256").update(JSON.stringify(Object.entries(headers ?? {}).sort())).digest("hex");
+}
+
+/** Key for one server's protocol era: the connection and the endpoint it calls. */
+export function mcpEraKey(connectionId: string, endpoint: string | URL) {
+  return `${connectionId}:era:${String(endpoint)}`;
+}
+
 function mcpHttpSessionKey(scope: string, headers: Record<string, string> | undefined) {
-  return `${scope}:${createHash("sha256").update(JSON.stringify(Object.entries(headers ?? {}).sort())).digest("hex")}`;
+  return `${scope}:${mcpCredentialFingerprint(headers)}`;
 }
 
 /** Cache only protocol headers; credential hashes and scope separate every
@@ -1011,4 +835,5 @@ export function forgetMcpHttpSession(input: { scope: string; headers?: Record<st
 export function forgetMcpHttpSessions(connectionId: string) {
   for (const key of sessions.keys()) if (key.startsWith(`${connectionId}:`)) sessions.delete(key);
   for (const key of initializing.keys()) if (key.startsWith(`${connectionId}:`)) initializing.delete(key);
+  for (const key of eras.keys()) if (key.startsWith(`${connectionId}:`)) eras.delete(key);
 }
