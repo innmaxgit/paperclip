@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { readdir, readFile, readlink } from "node:fs/promises";
 import path from "node:path";
+import { release } from "node:os";
 import { logger } from "./logger.js";
 
 export const AGENT_RUN_ENVIRONMENT_MARKERS = [
@@ -50,6 +51,16 @@ export function normalizeLoopbackAddress(address: string): string {
   if (lower.startsWith("::ffff:") && lower.includes(".")) return lower.slice("::ffff:".length);
   if (lower === "0:0:0:0:0:0:0:1") return "::1";
   return lower;
+}
+
+// WSL's Windows localhost relay owns root sockets outside the operator's
+// inspectable process tree. This is a host trust boundary, not an agent PID.
+export function isWslHostLoopbackPeer(
+  socket: LocalPeerEndpoints, peerUid: number, serverUid: number | undefined, kernelRelease: string,
+): boolean {
+  const loopback = (address: string) => ["127.0.0.1", "::1"].includes(normalizeLoopbackAddress(address));
+  return /microsoft.*wsl2/i.test(kernelRelease) && serverUid !== undefined && serverUid !== 0
+    && peerUid === 0 && loopback(socket.remoteAddress) && loopback(socket.localAddress);
 }
 
 function decodeProcNetAddress(hex: string): string | null {
@@ -210,6 +221,7 @@ const linuxInspector: LocalProcessInspector = {
       if (!entry) return null;
       const owner = owners.get(`socket:[${entry.inode}]`);
       if (owner !== undefined) return owner;
+      if (isWslHostLoopbackPeer(sockets[index]!, entry.uid, process.getuid?.(), release())) return "unsupported";
       const current = after ? findSocketInTables(after, sockets[index]!) : null;
       if (!current || current.inode !== entry.inode || entry.uid !== process.getuid?.()) return null;
       return { candidates: hidden };

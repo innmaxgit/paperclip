@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { Db } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
 import {
+  isWslHostLoopbackPeer,
   chainBelongsToAgentRun,
   createLocalAgentProcessBoundary,
   defaultLocalProcessInspector,
@@ -411,5 +412,17 @@ describe("connections owned by processes the server cannot inspect", () => {
   it("refuses board access when the connection's owner cannot be found", async () => {
     const boundary = boundaryFor(null, {});
     expect(await boundary.classify({ ...socket })).toBe("agent_run");
+  });
+});
+
+describe("WSL host loopback forwarding", () => {
+  it("only recognizes root-owned loopback peers on WSL for a non-root server", () => {
+    const socket = { remoteAddress: "127.0.0.1", remotePort: 50000, localAddress: "127.0.0.1", localPort: 3100 };
+    expect(isWslHostLoopbackPeer(socket, 0, 1000, "6.6-microsoft-standard-WSL2")).toBe(true);
+    expect(isWslHostLoopbackPeer(socket, 1000, 1000, "6.6-microsoft-standard-WSL2")).toBe(false);
+    expect(isWslHostLoopbackPeer(socket, 0, 0, "6.6-microsoft-standard-WSL2")).toBe(false);
+    expect(isWslHostLoopbackPeer(socket, 0, 1000, "6.6-generic")).toBe(false);
+    expect(isWslHostLoopbackPeer({ ...socket, remoteAddress: "192.168.1.1" }, 0, 1000, "6.6-microsoft-standard-WSL2")).toBe(false);
+    expect(isWslHostLoopbackPeer({ ...socket, remoteAddress: "::1", localAddress: "::ffff:127.0.0.1" }, 0, 1000, "6.6-microsoft-standard-WSL2")).toBe(true);
   });
 });
